@@ -1,0 +1,544 @@
+name: CI/CD Pipeline - Deploy to EC2 (No Docker)
+
+on:
+  push:
+    branches:
+      - main # main 브랜치에 push될 때 자동 배포
+      - develop # develop 브랜치도 배포하려면 추가
+    paths:
+      - "app/**" # app 폴더 변경시
+      - "app/core/config.py" # 설정 파일 변경시
+      - "requirements.txt" # 의존성 변경시
+      # 워크플로우 파일 변경은 배포를 트리거하지 않음 (무한 루프 방지)
+  workflow_dispatch: # 수동 실행 가능
+
+jobs:
+  # 1단계: 코드 품질 검사 및 테스트
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    continue-on-error: true # GitHub Actions runner 문제(디스크 부족 등)로 실패해도 배포는 진행
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          # 디스크 공간 확인
+          df -h
+
+          # pip 캐시 정리
+          pip cache purge || true
+
+          # 최소한의 패키지만 설치 (테스트용)
+          python -m pip install --upgrade pip --no-cache-dir
+
+          # 필수 패키지만 설치 (config.py 확인용)
+          pip install --no-cache-dir pydantic-settings python-dotenv
+
+          # flake8만 설치 (lint용)
+          pip install --no-cache-dir flake8
+
+          # requirements.txt의 일부만 설치 (전체 설치 시 디스크 부족)
+          # 실제 배포는 EC2에서 수행하므로 여기서는 최소한만 설치
+
+      - name: Lint with flake8
+        run: |
+          # 문법 에러와 undefined names 검사
+          flake8 app --count --select=E9,F63,F7,F82 --show-source --statistics
+          # 복잡도 경고 (선택사항)
+          flake8 app --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        continue-on-error: true
+
+      # 테스트가 있다면 실행
+      # - name: Run tests
+      #   run: |
+      #     pytest tests/ -v --cov=app --cov-report=xml
+
+      - name: Check config.py (필수 검증)
+        run: |
+          echo "=== 핵심 검증: config.py 확인 ==="
+
+          # config.py 파일 존재 확인
+          if [ ! -f "app/core/config.py" ]; then
+            echo "❌ app/core/config.py 파일이 없습니다"
+            exit 1
+          fi
+
+          # Python으로 config.py 로드 테스트
+          if ! python -c "from app.core.config import settings; print('✅ Config loaded successfully')" 2>&1; then
+            echo "❌ config.py 로드 실패"
+            echo "=== 에러 상세 정보 ==="
+            python -c "from app.core.config import settings" 2>&1 || true
+            exit 1
+          fi
+
+          echo "✅ config.py 검증 완료"
+
+  # 2단계: EC2에 배포
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+    needs: test # 테스트 단계 완료 후 배포
+    if: github.ref == 'refs/heads/main' # main 브랜치일 때만 배포
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Pre-deployment validation
+        run: |
+          echo "=== 배포 전 핵심 검증 ==="
+          # Python 환경 설정 (최소한만)
+          python -m pip install --upgrade pip --no-cache-dir || true
+          pip install --no-cache-dir pydantic-settings python-dotenv || true
+
+          # config.py가 제대로 로드되는지 확인 (핵심 검증)
+          if ! python -c "from app.core.config import settings; print('✅ Config loaded successfully')"; then
+            echo "❌ config.py 로드 실패 - 배포를 중단합니다"
+            exit 1
+          fi
+
+          # app 폴더 구조 확인
+          if [ ! -d "app" ]; then
+            echo "❌ app 폴더가 없습니다 - 배포를 중단합니다"
+            exit 1
+          fi
+
+          if [ ! -f "app/api_server.py" ]; then
+            echo "❌ app/api_server.py가 없습니다 - 배포를 중단합니다"
+            exit 1
+          fi
+
+          echo "✅ 핵심 검증 완료 - 배포를 진행합니다"
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          # Secrets 확인
+          if [ -z "${{ secrets.EC2_SSH_KEY }}" ]; then
+            echo "❌ EC2_SSH_KEY secret이 설정되지 않았습니다"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.EC2_HOST }}" ]; then
+            echo "❌ EC2_HOST secret이 설정되지 않았습니다"
+            exit 1
+          fi
+
+          if [ -z "${{ secrets.EC2_USERNAME }}" ]; then
+            echo "❌ EC2_USERNAME secret이 설정되지 않았습니다"
+            exit 1
+          fi
+
+          # SSH 키 파일 저장 (개행 문자 보존)
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+
+          # SSH 키 파일 형식 확인
+          echo "=== SSH 키 파일 확인 ==="
+          if [ ! -f ~/.ssh/id_rsa ]; then
+            echo "❌ SSH 키 파일이 생성되지 않았습니다"
+            exit 1
+          fi
+
+          # SSH 키 형식 검증
+          if ! grep -q "BEGIN.*PRIVATE KEY" ~/.ssh/id_rsa; then
+            echo "❌ SSH 키 형식이 올바르지 않습니다 (BEGIN PRIVATE KEY를 찾을 수 없음)"
+            echo "키 파일 첫 줄: $(head -n 1 ~/.ssh/id_rsa)"
+            exit 1
+          fi
+
+          echo "✅ SSH 키 파일 생성 완료"
+          echo "키 파일 크기: $(wc -c < ~/.ssh/id_rsa) bytes"
+
+          # SSH 연결 테스트
+          echo "=== SSH 연결 테스트 ==="
+          echo "호스트: ${{ secrets.EC2_HOST }}"
+          echo "사용자: ${{ secrets.EC2_USERNAME }}"
+
+          # known_hosts 파일 초기화 및 호스트 추가
+          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts 2>&1 || {
+            echo "⚠️  ssh-keyscan 실패 (계속 진행)"
+          }
+
+          # SSH 연결 테스트 (verbose 모드로 상세 정보 출력)
+          echo "=== SSH 연결 시도 ==="
+          ssh -v -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o UserKnownHostsFile=~/.ssh/known_hosts ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} "echo 'SSH 연결 성공!'" 2>&1 || {
+            echo "❌ SSH 연결 실패"
+            echo "=== 연결 실패 원인 확인 ==="
+            echo "호스트: ${{ secrets.EC2_HOST }}"
+            echo "사용자: ${{ secrets.EC2_USERNAME }}"
+            echo "SSH 키 파일 존재: $([ -f ~/.ssh/id_rsa ] && echo '예' || echo '아니오')"
+            echo "SSH 키 권한: $(ls -l ~/.ssh/id_rsa 2>&1 || echo '확인 불가')"
+            exit 1
+          }
+
+          echo "✅ SSH 연결 성공!"
+
+      - name: Create .env file
+        run: |
+          # .env 파일 생성 (Secrets가 있으면 사용, 없으면 주석 처리)
+          {
+            echo "# Application settings"
+            echo "USE_QLORA=false"
+            echo "MODEL_DEVICE=cpu"
+            echo "MODEL_DTYPE=float32"
+            echo "QLORA_MODEL_NAME=K-intelligence/Midm-2.0-Mini-Instruct"
+            echo "CORS_ORIGINS=[\"*\"]"
+            echo ""
+            echo "# Database configuration (선택사항 - app/core/config.py의 기본값 사용 가능)"
+            if [ -n "${{ secrets.DATABASE_URL }}" ]; then
+              echo "DATABASE_URL=${{ secrets.DATABASE_URL }}"
+            else
+              echo "# DATABASE_URL not set, using app/core/config.py defaults"
+            fi
+            if [ -n "${{ secrets.POSTGRES_PASSWORD }}" ]; then
+              echo "POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}"
+            else
+              echo "# POSTGRES_PASSWORD not set, using app/core/config.py defaults"
+            fi
+            echo ""
+            echo "# Gemini API (선택사항)"
+            GEMINI_KEY="${{ secrets.GEMINI_API_KEY }}"
+            if [ -n "$GEMINI_KEY" ]; then
+              echo "✅ GEMINI_API_KEY Secret이 설정되어 있습니다 (길이: ${#GEMINI_KEY})"
+              echo "GEMINI_API_KEY=$GEMINI_KEY"
+            else
+              echo "⚠️  GEMINI_API_KEY Secret이 설정되지 않았습니다"
+              echo "# GEMINI_API_KEY not set"
+            fi
+            echo "GEMINI_MODEL=gemini-pro"
+          } > .env
+
+      - name: Copy files to EC2
+        run: |
+          echo "=== EC2 디렉토리 생성 ==="
+          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} "mkdir -p ~/langchain" || {
+            echo "❌ EC2 디렉토리 생성 실패"
+            exit 1
+          }
+
+          echo "=== 파일 동기화 시작 ==="
+          # app 폴더와 필수 파일만 배포
+          rsync -avz \
+            --exclude 'libs' \
+            --exclude 'frontend' \
+            --exclude '/models' \
+            --exclude 'image' \
+            --exclude 'docs' \
+            --exclude '__pycache__' \
+            --exclude '*.pyc' \
+            --exclude '.git' \
+            --exclude 'venv' \
+            --exclude '.venv' \
+            --exclude '*.log' \
+            --include 'app/' \
+            --include 'app/**' \
+            --include 'config.py' \
+            --include 'requirements.txt' \
+            --include 'run.py' \
+            --include 'check_env.sh' \
+            --exclude '*' \
+            -e "ssh -o StrictHostKeyChecking=no" \
+            ./ ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }}:~/langchain/ || {
+            echo "❌ 파일 동기화 실패"
+            exit 1
+          }
+
+          echo "=== check_env.sh 실행 권한 부여 ==="
+          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} "chmod +x ~/langchain/check_env.sh" || {
+            echo "⚠️  check_env.sh 권한 설정 실패 (계속 진행)"
+          }
+
+          echo "=== .env 파일 전송 ==="
+          # .env 파일 별도 전송
+          scp -o StrictHostKeyChecking=no .env ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }}:~/langchain/.env || {
+            echo "⚠️  .env 파일 전송 실패 (계속 진행)"
+          }
+
+          echo "✅ 파일 복사 완료"
+
+      - name: Deploy on EC2
+        run: |
+          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} << 'EOF'
+            set -e  # 에러 발생시 중단
+
+            cd ~/langchain
+
+            echo "=== .env 파일 확인 ==="
+            if [ -f ".env" ]; then
+              echo "✅ .env 파일이 존재합니다"
+              echo ""
+              echo "=== .env 파일 내용 (민감 정보 마스킹) ==="
+              # 패스워드와 API 키는 마스킹하여 표시
+              cat .env | sed -E 's/(PASSWORD|KEY|SECRET)=.*/\1=***MASKED***/g'
+              echo ""
+              echo "=== .env 파일 전체 내용 (보안 확인용) ==="
+              echo "파일 라인 수: $(wc -l < .env)"
+              echo "파일 크기: $(wc -c < .env) bytes"
+            else
+              echo "⚠️  .env 파일이 존재하지 않습니다"
+            fi
+            echo ""
+
+            echo "=== 디스크 공간 확인 ==="
+            df -h
+            echo ""
+
+            # 디스크 공간 정리 (필요시)
+            echo "=== 디스크 공간 정리 ==="
+            # APT 캐시 정리
+            sudo apt-get clean || true
+            sudo apt-get autoclean || true
+
+            # 불필요한 패키지 제거
+            sudo apt-get autoremove -y || true
+
+            # pip 캐시 정리 (이미 설치된 경우)
+            if [ -d "$HOME/.cache/pip" ]; then
+              rm -rf "$HOME/.cache/pip" || true
+            fi
+
+            # 로그 파일 정리
+            sudo journalctl --vacuum-time=3d || true
+
+            echo "=== 정리 후 디스크 공간 ==="
+            df -h
+            echo ""
+
+            echo "=== Python 환경 확인 ==="
+            # Python 3.11 설치 확인
+            if ! command -v python3.11 &> /dev/null; then
+              echo "Python 3.11 설치 중..."
+              sudo apt-get update || {
+                echo "❌ apt-get update 실패"
+                exit 1
+              }
+              sudo apt-get install -y software-properties-common || {
+                echo "❌ software-properties-common 설치 실패"
+                exit 1
+              }
+              sudo add-apt-repository -y ppa:deadsnakes/ppa || {
+                echo "❌ PPA 추가 실패"
+                exit 1
+              }
+              sudo apt-get update || {
+                echo "❌ apt-get update 실패"
+                exit 1
+              }
+              sudo apt-get install -y python3.11 python3.11-venv python3.11-dev || {
+                echo "❌ Python 3.11 설치 실패"
+                exit 1
+              }
+              echo "✅ Python 3.11 설치 완료"
+            else
+              echo "✅ Python 3.11 이미 설치됨"
+              python3.11 --version
+            fi
+
+            # 시스템 의존성 설치 (PostgreSQL 클라이언트 라이브러리용)
+            echo "시스템 의존성 설치 중..."
+            sudo apt-get install -y gcc g++ libpq-dev postgresql-client || true
+
+            echo "=== 가상환경 설정 ==="
+            # 가상환경 생성 또는 재생성
+            if [ -d "venv" ]; then
+              echo "기존 가상환경 제거 중..."
+              rm -rf venv
+            fi
+
+            python3.11 -m venv venv || {
+              echo "❌ 가상환경 생성 실패"
+              exit 1
+            }
+
+            source venv/bin/activate || {
+              echo "❌ 가상환경 활성화 실패"
+              exit 1
+            }
+
+            echo "✅ 가상환경 생성 및 활성화 완료"
+
+            echo "=== Python 패키지 설치 ==="
+            pip install --upgrade pip --no-cache-dir || {
+              echo "❌ pip 업그레이드 실패"
+              exit 1
+            }
+
+            echo "=== 배포용 requirements.txt 확인 ==="
+            # app/requirements.txt 우선 사용 (EC2 배포용)
+            if [ -f "app/requirements.txt" ]; then
+              REQUIREMENTS_FILE="app/requirements.txt"
+              echo "✅ app/requirements.txt 사용 (EC2 배포용, CPU 전용)"
+            elif [ -f "requirements.txt" ]; then
+              REQUIREMENTS_FILE="requirements.txt"
+              echo "⚠️  루트 requirements.txt 사용 (app/requirements.txt 권장)"
+            else
+              echo "❌ requirements.txt 파일이 없습니다"
+              exit 1
+            fi
+
+            echo "=== 패키지 설치 시작 ($REQUIREMENTS_FILE) ==="
+            pip install --no-cache-dir -r "$REQUIREMENTS_FILE" || {
+              echo "❌ 패키지 설치 실패"
+              echo "=== 설치 실패한 패키지 확인 ==="
+              pip list || true
+              exit 1
+            }
+
+            echo "✅ 패키지 설치 완료"
+
+            echo "=== .env 파일 최종 확인 ==="
+            if [ -f ".env" ]; then
+              echo "✅ .env 파일 확인됨"
+              echo "파일 크기: $(wc -c < .env) bytes"
+              echo "파일 라인 수: $(wc -l < .env)"
+              echo ""
+              echo "설정된 환경 변수 키 목록:"
+              grep -v '^#' .env | grep -v '^$' | cut -d'=' -f1 | sort
+              echo ""
+              echo "=== 주요 설정 확인 (값 마스킹) ==="
+              echo "USE_QLORA=$(grep '^USE_QLORA=' .env | cut -d'=' -f2 || echo 'not set')"
+              echo "MODEL_DEVICE=$(grep '^MODEL_DEVICE=' .env | cut -d'=' -f2 || echo 'not set')"
+              echo "CORS_ORIGINS=$(grep '^CORS_ORIGINS=' .env | cut -d'=' -f2 || echo 'not set')"
+              echo "GEMINI_MODEL=$(grep '^GEMINI_MODEL=' .env | cut -d'=' -f2 || echo 'not set')"
+              echo "DATABASE_URL=$(if grep -q '^DATABASE_URL=' .env; then echo '***SET***'; else echo 'not set'; fi)"
+
+              # GEMINI_API_KEY 확인 (더 자세히)
+              if grep -q '^GEMINI_API_KEY=' .env; then
+                GEMINI_LINE=$(grep '^GEMINI_API_KEY=' .env)
+                GEMINI_VALUE=$(echo "$GEMINI_LINE" | cut -d'=' -f2-)
+                if [ -n "$GEMINI_VALUE" ]; then
+                  GEMINI_LEN=${#GEMINI_VALUE}
+                  echo "GEMINI_API_KEY=***SET*** (길이: $GEMINI_LEN)"
+                else
+                  echo "GEMINI_API_KEY=***EMPTY*** (키는 있지만 값이 비어있음)"
+                fi
+              else
+                echo "GEMINI_API_KEY=not set (줄 자체가 없음)"
+              fi
+
+              echo ""
+              echo "=== .env 파일 전체 내용 (주석 제외) ==="
+              grep -v '^#' .env | grep -v '^$'
+            else
+              echo "❌ .env 파일이 없습니다"
+              echo "app/core/config.py의 기본값을 사용합니다"
+            fi
+            echo ""
+
+            echo "=== Systemd 서비스 설정 ==="
+            # Systemd 서비스 파일 생성
+            sudo tee /etc/systemd/system/langchain-fastapi.service > /dev/null << SERVICE_EOF
+            [Unit]
+            Description=LangChain FastAPI Application
+            After=network.target
+
+            [Service]
+            Type=simple
+            User=$USER
+            WorkingDirectory=$HOME/langchain
+            Environment="PATH=$HOME/langchain/venv/bin"
+            EnvironmentFile=$HOME/langchain/.env
+            ExecStart=$HOME/langchain/venv/bin/uvicorn app.api_server:app --host 0.0.0.0 --port 8000
+            Restart=always
+            RestartSec=10
+            StandardOutput=journal
+            StandardError=journal
+
+            [Install]
+            WantedBy=multi-user.target
+            SERVICE_EOF
+
+            # Systemd 서비스 재로드 및 시작
+            echo "=== Systemd 서비스 재로드 ==="
+            sudo systemctl daemon-reload || {
+              echo "❌ systemctl daemon-reload 실패"
+              exit 1
+            }
+
+            echo "=== 기존 서비스 중지 ==="
+            sudo systemctl stop langchain-fastapi || true
+
+            echo "=== 서비스 활성화 ==="
+            sudo systemctl enable langchain-fastapi || {
+              echo "❌ 서비스 활성화 실패"
+              exit 1
+            }
+
+            echo "=== 서비스 시작 ==="
+            sudo systemctl start langchain-fastapi || {
+              echo "❌ 서비스 시작 실패"
+              echo "=== 서비스 상태 확인 ==="
+              sudo systemctl status langchain-fastapi --no-pager -l || true
+              echo "=== 최근 로그 확인 ==="
+              sudo journalctl -u langchain-fastapi -n 50 --no-pager || true
+              exit 1
+            }
+
+            echo "=== 배포 완료 ==="
+            sleep 5
+
+            # 서비스 상태 확인
+            echo "=== 서비스 상태 확인 ==="
+            sudo systemctl status langchain-fastapi --no-pager -l || {
+              echo "⚠️  서비스 상태 확인 실패"
+            }
+
+            # 최근 로그 확인 (최근 50줄)
+            echo "=== 최근 로그 확인 (50줄) ==="
+            sudo journalctl -u langchain-fastapi -n 50 --no-pager || {
+              echo "⚠️  로그 확인 실패"
+            }
+          EOF
+
+      - name: Health Check
+        run: |
+          echo "Waiting for service to be ready..."
+          sleep 15  # Python 서비스는 Docker보다 빠르게 시작됨
+
+          # 헬스체크 (최대 15번 시도, 총 2분 30초)
+          for i in {1..15}; do
+            if curl -f http://${{ secrets.EC2_HOST }}:8000/health; then
+              echo "✅ Service is healthy!"
+              exit 0
+            fi
+            echo "Attempt $i/15 failed, retrying in 10s..."
+            sleep 10
+          done
+
+          echo "❌ Health check failed after 15 attempts"
+          # 실패 시 로그 확인
+          ssh -o StrictHostKeyChecking=no ${{ secrets.EC2_USERNAME }}@${{ secrets.EC2_HOST }} "sudo journalctl -u langchain-fastapi -n 100 --no-pager" || true
+          exit 1
+
+      - name: Cleanup SSH
+        if: always()
+        run: rm -f ~/.ssh/id_rsa
+
+  # 3단계: 배포 알림 (선택사항)
+  notify:
+    name: Send Notification
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: always()
+
+    steps:
+      - name: Deployment Status
+        run: |
+          if [ "${{ needs.deploy.result }}" == "success" ]; then
+            echo "✅ Deployment successful to ${{ secrets.EC2_HOST }}"
+          else
+            echo "❌ Deployment failed"
+            exit 1
+          fi

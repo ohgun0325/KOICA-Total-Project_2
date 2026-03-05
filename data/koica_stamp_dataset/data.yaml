@@ -1,0 +1,8 @@
+# 인감도장 검출 데이터셋 (자동 생성)
+path: C:\Users\harry\KPMG\langchain\data\koica_stamp_dataset
+train: images/train
+val: images/val
+test: images/test
+
+nc: 5
+names: ['postec', 'idino', 'redi', 'KCA', 'sungshin']
